@@ -2,6 +2,11 @@ import numpy as np
 from picodl.nn import NeuralNet
 
 
+def _sd(param):
+    # state/compute dtype, at least float32 (so float16 eps don't underflow)
+    return np.promote_types(param.data.dtype, np.float32)
+
+
 class Optimizer:
     def step(self, net: NeuralNet) -> None:
         raise NotImplementedError
@@ -14,7 +19,8 @@ class SGD(Optimizer):
     def step(self, net: NeuralNet) -> None:
         for param in net.params():
             if param.grad is not None:
-                param.data -= self.lr * param.grad
+                sd = _sd(param)
+                param.data -= (self.lr * param.grad.astype(sd, copy=False)).astype(param.data.dtype)
 
 
 class RMSprop(Optimizer):
@@ -30,9 +36,11 @@ class RMSprop(Optimizer):
                 continue
             key = id(param)
             if key not in self.cache:
-                self.cache[key] = np.zeros_like(param.data)
-            self.cache[key] = self.decay * self.cache[key] + (1 - self.decay) * (param.grad ** 2)
-            param.data -= self.lr * param.grad / (np.sqrt(self.cache[key]) + self.eps)
+                self.cache[key] = np.zeros(param.data.shape, dtype=_sd(param))
+            g = param.grad.astype(_sd(param), copy=False)
+            self.cache[key] = self.decay * self.cache[key] + (1 - self.decay) * (g * g)
+            upd = self.lr * g / (np.sqrt(self.cache[key]) + self.eps)
+            param.data -= upd.astype(param.data.dtype)
 
 
 class Adam(Optimizer):
@@ -52,13 +60,21 @@ class Adam(Optimizer):
                 continue
             key = id(param)
             if key not in self.m:
-                self.m[key] = np.zeros_like(param.data)
-                self.v[key] = np.zeros_like(param.data)
-            self.m[key] = self.beta1 * self.m[key] + (1 - self.beta1) * param.grad
-            self.v[key] = self.beta2 * self.v[key] + (1 - self.beta2) * (param.grad ** 2)
-            m_hat = self.m[key] / (1 - self.beta1 ** self.t)
-            v_hat = self.v[key] / (1 - self.beta2 ** self.t)
-            param.data -= self.lr * m_hat / (np.sqrt(v_hat) + self.eps)
+                self.m[key] = np.zeros(param.data.shape, dtype=_sd(param))
+                self.v[key] = np.zeros(param.data.shape, dtype=_sd(param))
+            m, v, g = self.m[key], self.v[key], param.grad.astype(_sd(param), copy=False)
+            m *= self.beta1
+            m += (1 - self.beta1) * g
+            v *= self.beta2
+            v += (1 - self.beta2) * g * g
+            bc1 = 1 - self.beta1 ** self.t
+            bc2 = 1 - self.beta2 ** self.t
+            denom = np.sqrt(v)
+            denom /= np.sqrt(bc2)
+            denom += self.eps
+            upd = m / denom
+            upd *= self.lr / bc1
+            param.data -= upd.astype(param.data.dtype)
 
 
 class AdamW(Optimizer):
@@ -81,11 +97,19 @@ class AdamW(Optimizer):
                 continue
             key = id(param)
             if key not in self.m:
-                self.m[key] = np.zeros_like(param.data)
-                self.v[key] = np.zeros_like(param.data)
+                self.m[key] = np.zeros(param.data.shape, dtype=_sd(param))
+                self.v[key] = np.zeros(param.data.shape, dtype=_sd(param))
             param.data -= self.lr * self.weight_decay * param.data
-            self.m[key] = self.beta1 * self.m[key] + (1 - self.beta1) * param.grad
-            self.v[key] = self.beta2 * self.v[key] + (1 - self.beta2) * (param.grad ** 2)
-            m_hat = self.m[key] / (1 - self.beta1 ** self.t)
-            v_hat = self.v[key] / (1 - self.beta2 ** self.t)
-            param.data -= self.lr * m_hat / (np.sqrt(v_hat) + self.eps)
+            m, v, g = self.m[key], self.v[key], param.grad.astype(_sd(param), copy=False)
+            m *= self.beta1
+            m += (1 - self.beta1) * g
+            v *= self.beta2
+            v += (1 - self.beta2) * g * g
+            bc1 = 1 - self.beta1 ** self.t
+            bc2 = 1 - self.beta2 ** self.t
+            denom = np.sqrt(v)
+            denom /= np.sqrt(bc2)
+            denom += self.eps
+            upd = m / denom
+            upd *= self.lr / bc1
+            param.data -= upd.astype(param.data.dtype)

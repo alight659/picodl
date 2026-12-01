@@ -1,10 +1,20 @@
 import numpy as np
+from picodl.dtype import resolve_dtype, get_default_dtype
 
 
 class Tensor:
 
-    def __init__(self, data, requires_grad=False, _children=(), _op=""):
-        self.data = np.asarray(data, dtype=np.float64)
+    def __init__(self, data, requires_grad=False, _children=(), _op="", dtype=None):
+        if dtype is not None:
+            dt = resolve_dtype(dtype)
+        elif _children:
+            # op result: keep float dtype the op produced
+            dt = np.asarray(data).dtype
+            if not (np.issubdtype(dt, np.floating) or dt.name == "bfloat16"):
+                dt = get_default_dtype()
+        else:
+            dt = get_default_dtype()
+        self.data = np.asarray(data, dtype=dt)
         self.requires_grad = requires_grad
         self.grad = None
         self._backward = lambda: None
@@ -18,18 +28,41 @@ class Tensor:
     def zero_grad(self):
         self.grad = None
 
+    @property
+    def dtype(self):
+        return self.data.dtype
+
+    def astype(self, dtype):
+        # Differentiable dtype cast. Gradient - cast back to the source dtype.
+        dt = resolve_dtype(dtype)
+        if dt == self.data.dtype:
+            return self
+        out = Tensor(self.data.astype(dt), self.requires_grad, (self,), "astype", dtype=dt)
+
+        def _backward():
+            if self.requires_grad:
+                self._accumulate(out.grad.astype(self.data.dtype))
+        out._backward = _backward
+        return out
+
+    to = astype
+
     def _wrap(self, other):
-        return other if isinstance(other, Tensor) else Tensor(other)
+        return other if isinstance(other, Tensor) else Tensor(other, dtype=self.data.dtype)
 
     def _accumulate(self, grad):
+        if grad.shape != self.data.shape:
+            while grad.ndim > self.data.ndim:
+                grad = grad.sum(axis=0)
+            for i, dim in enumerate(self.data.shape):
+                if dim == 1 and grad.shape[i] != 1:
+                    grad = grad.sum(axis=i, keepdims=True)
         if self.grad is None:
-            self.grad = np.zeros_like(self.data)
-        while grad.ndim > self.data.ndim:
-            grad = grad.sum(axis=0)
-        for i, dim in enumerate(self.data.shape):
-            if dim == 1 and grad.shape[i] != 1:
-                grad = grad.sum(axis=i, keepdims=True)
-        self.grad += grad
+            if grad.shape != self.data.shape:
+                grad = np.broadcast_to(grad, self.data.shape)
+            self.grad = grad.astype(self.data.dtype, copy=True)
+        else:
+            self.grad += grad
 
     def __add__(self, other):
         other = self._wrap(other)
@@ -95,9 +128,9 @@ class Tensor:
 
         def _backward():
             if self.requires_grad:
-                self._accumulate(out.grad @ other.data.swapaxes(-1, -2))
+                self._accumulate(out.grad @ other.data.T)
             if other.requires_grad:
-                other._accumulate(self.data.swapaxes(-1, -2) @ out.grad)
+                other._accumulate(self.data.T @ out.grad)
         out._backward = _backward
         return out
 
@@ -204,7 +237,7 @@ class Tensor:
         out_w = (Wp - kw) // stride + 1
 
         # im2col
-        cols = np.zeros((N, C, kh, kw, out_h, out_w))
+        cols = np.zeros((N, C, kh, kw, out_h, out_w), dtype=x.dtype)
         for i in range(kh):
             for j in range(kw):
                 cols[:, :, i, j, :, :] = x[:, :, i:i + stride * out_h:stride, j:j + stride * out_w:stride]
@@ -303,23 +336,33 @@ class Tensor:
         # tanh approximation: 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))
         c = np.sqrt(2 / np.pi)
         x = self.data
-        inner = c * (x + 0.044715 * x ** 3)
+        x2 = x * x
+        inner = x2 * 0.044715
+        inner += 1.0
+        inner *= x
+        inner *= c
         t = np.tanh(inner)
-        result = 0.5 * x * (1 + t)
+        result = x * (1 + t)
+        result *= 0.5
         out = Tensor(result, self.requires_grad, (self,), "gelu")
 
         def _backward():
             if self.requires_grad:
-                dtanh = 1 - t ** 2
-                dinner = c * (1 + 3 * 0.044715 * x ** 2)
-                dresult = 0.5 * (1 + t) + 0.5 * x * dtanh * dinner
-                self._accumulate(out.grad * dresult)
+                dinner = x2 * (3 * 0.044715 * c)
+                dinner += c
+                dresult = 1 - t * t
+                dresult *= x
+                dresult *= dinner
+                dresult += 1 + t
+                dresult *= 0.5
+                dresult *= out.grad
+                self._accumulate(dresult)
         out._backward = _backward
         return out
 
     def max(self, axis=None, keepdims=False):
         out_data = self.data.max(axis=axis, keepdims=True)
-        mask = (self.data == out_data).astype(np.float64)
+        mask = (self.data == out_data).astype(self.data.dtype)
         # break ties: only count first occurrence
         count = mask.sum(axis=axis, keepdims=True)
         mask = mask / count
@@ -463,7 +506,7 @@ class Tensor:
         out_h = (H - kh) // stride + 1
         out_w = (W - kw) // stride + 1
 
-        cols = np.zeros((N, C, kh, kw, out_h, out_w))
+        cols = np.zeros((N, C, kh, kw, out_h, out_w), dtype=x.dtype)
         for i in range(kh):
             for j in range(kw):
                 cols[:, :, i, j, :, :] = x[:, :, i:i + stride * out_h:stride, j:j + stride * out_w:stride]
@@ -479,7 +522,7 @@ class Tensor:
                 grad = out.grad
                 for i in range(kh):
                     for j in range(kw):
-                        mask = (argmax == (i * kw + j)).astype(np.float64)
+                        mask = (argmax == (i * kw + j)).astype(self.data.dtype)
                         dx[:, :, i:i + stride * out_h:stride, j:j + stride * out_w:stride] += mask * grad
                 self._accumulate(dx)
         out._backward = _backward
@@ -493,7 +536,7 @@ class Tensor:
         out_h = (H - kh) // stride + 1
         out_w = (W - kw) // stride + 1
 
-        cols = np.zeros((N, C, kh, kw, out_h, out_w))
+        cols = np.zeros((N, C, kh, kw, out_h, out_w), dtype=x.dtype)
         for i in range(kh):
             for j in range(kw):
                 cols[:, :, i, j, :, :] = x[:, :, i:i + stride * out_h:stride, j:j + stride * out_w:stride]
